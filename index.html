@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Pizza Call Assistant — Improved (English only)</title>
+<style>
+  :root{--bg:#f6f7fb;--card:#ffffff;--muted:#6b7280;--accent:#0ea5a3;--accent-2:#2563eb;--bot-bg:#eef2ff;--user-bg:#e6fffa;--border:#e6e9ef}
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;background:var(--bg);color:#023047;display:flex;align-items:center;justify-content:center;padding:20px}
+  .phone{width:380px;background:var(--card);border-radius:20px;box-shadow:0 10px 30px rgba(16,24,40,0.08);padding:16px;border:1px solid var(--border)}
+  .top{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+  .avatar{width:56px;height:56px;border-radius:12px;background:linear-gradient(135deg,#60a5fa,#34d399);display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;font-size:18px}
+  .title{font-size:18px;font-weight:700;color:#0f172a}
+  .sub{color:var(--muted);font-size:12px}
+  .log{height:360px;overflow:auto;background:linear-gradient(180deg,#fff,#fbfdff);border-radius:12px;padding:12px;margin-bottom:12px;border:1px solid var(--border)}
+  .bubble{display:inline-block;padding:10px 12px;border-radius:12px;margin:6px 0;max-width:86%;line-height:1.35;box-shadow:0 2px 0 rgba(2,6,23,0.02);font-size:14px}
+  .bot{background:var(--bot-bg);color:#072038;border:1px solid #dbeafe}
+  .user{background:var(--user-bg);color:#044e3b;margin-left:auto;text-align:right;border:1px solid #d1fae5}
+  .typing{font-style:italic;opacity:.8}
+  .bottom{display:flex;gap:8px;margin-top:8px}
+  button{flex:1;padding:12px;border-radius:10px;border:none;font-weight:700;cursor:pointer;font-size:14px}
+  #startBtn{background:linear-gradient(90deg,var(--accent),var(--accent-2));color:white}
+  #stopBtn{background:#ef4444;color:white}
+  .small{font-size:12px;color:var(--muted)}
+  .menu{margin-top:8px;font-size:13px;color:#0b3b57;background:#f1f8ff;padding:10px;border-radius:8px;border:1px solid #e6f0ff}
+  .statusRow{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+  .timer{font-weight:700;color:#0b7285}
+  .controls-right{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .ghost{background:transparent;border:1px solid var(--border);color:var(--muted);padding:8px 10px;border-radius:8px}
+</style>
+</head>
+<body>
+
+<div class="phone" role="application" aria-label="Pizza Order Assistant">
+  <div class="top">
+    <div class="avatar" id="agentAvatar">PA</div>
+    <div>
+      <div class="title">Pizza Call Assistant</div>
+      <div class="sub">Improved voice & fuzzy matching — English only</div>
+    </div>
+    <div style="margin-left:auto;text-align:right">
+      <div class="small">Call timer</div>
+      <div class="timer" id="callTimer">00:00</div>
+    </div>
+  </div>
+
+  <div class="statusRow">
+    <div class="small">Status: <strong id="status">Idle</strong></div>
+    <div class="controls-right">
+      <select id="voiceGender" title="Voice">
+        <option value="default">Default voice</option>
+        <option value="female">Female</option>
+        <option value="male">Male</option>
+      </select>
+      <div class="small" style="padding:8px;background:#fff;border-radius:8px;border:1px solid var(--border);">English only</div>
+    </div>
+  </div>
+
+  <div class="menu small">Menu preview: <span id="menuPreview">Margherita, Veggie Deluxe, Pepperoni, Paneer Special, Farmhouse</span></div>
+
+  <div class="log" id="log" aria-live="polite"></div>
+
+  <div style="display:flex;gap:8px;margin-top:8px">
+    <button class="ghost" id="clearOrders">Clear Orders</button>
+  </div>
+
+  <div style="height:8px"></div>
+
+  <div class="bottom">
+    <button id="startBtn">Start Call</button>
+    <button id="stopBtn">Stop</button>
+  </div>
+</div>
+
+<script>
+/* Improvements:
+ - stronger fuzzy matching (lower threshold)
+ - better number parsing (words -> numbers up to 999)
+ - guaranteed address request (will explicitly ask and await it)
+ - buffered recognition to join short chunks
+ - English-only recognition and TTS tuned for higher-quality voices
+*/
+
+/* ---------- Config ---------- */
+const menuItems = ["Margherita","Veggie Deluxe","Pepperoni","Paneer Special","Farmhouse"];
+document.getElementById('menuPreview').textContent = menuItems.join(', ');
+
+/* ---------- UI Refs ---------- */
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const timerEl = document.getElementById('callTimer');
+const voiceGender = document.getElementById('voiceGender');
+const clearBtn = document.getElementById('clearOrders');
+
+/* ---------- Storage ---------- */
+let orders = JSON.parse(localStorage.getItem('orders_light_v4')||'[]');
+function saveOrders(){ localStorage.setItem('orders_light_v4', JSON.stringify(orders)); }
+function addOrder(o){ orders.unshift(o); saveOrders(); }
+
+/* ---------- UI helpers ---------- */
+function appendBubbleRaw(who, text){
+  const d = document.createElement('div');
+  d.className = 'bubble ' + (who === 'bot' ? 'bot' : 'user');
+  d.textContent = text;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+  return d;
+}
+function botBubble(text, typingMs=0){
+  if(typingMs>0){
+    const ph = appendBubbleRaw('bot', '...');
+    ph.classList.add('typing');
+    setTimeout(()=>{ ph.classList.remove('typing'); ph.textContent = text; logEl.scrollTop = logEl.scrollHeight; }, typingMs);
+  } else appendBubbleRaw('bot', text);
+}
+function userBubble(text){ appendBubbleRaw('user', text); }
+
+/* ---------- TTS (prefer high-quality voices) ---------- */
+function getVoicesSync(){
+  const v = speechSynthesis.getVoices();
+  if(v.length) return v;
+  speechSynthesis.onvoiceschanged = ()=>{};
+  return speechSynthesis.getVoices() || [];
+}
+function chooseHighQualityVoice(preferGender){
+  const voices = getVoicesSync();
+  if(!voices || voices.length===0) return null;
+  let candidate = voices.find(v => v.lang && /en(-|_)?in|en-IN|en-GB|en-US/i.test(v.lang) && /google|wavenet|neural|amazon|alloy|samantha/i.test(v.name.toLowerCase()));
+  if(!candidate) candidate = voices.find(v => /en-IN/i.test(v.lang));
+  if(!candidate) candidate = voices.find(v => /en-?us|en-?gb/i.test(v.lang));
+  if(preferGender && candidate){
+    const pref = preferGender === 'female' ? ['female','woman','zira','samantha','alloy'] : ['male','man','dave','alex','matthew'];
+    const refined = voices.find(v => pref.some(k => v.name.toLowerCase().includes(k)) && v.lang && /en/i.test(v.lang));
+    if(refined) candidate = refined;
+  }
+  return candidate || voices[0];
+}
+function speak(text, opts={}, onend=null){
+  if(!('speechSynthesis' in window)){ appendBubbleRaw('bot','(TTS not supported)'); onend && onend(); return; }
+  const voice = chooseHighQualityVoice(voiceGender.value);
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'en-IN';
+  if(voice) u.voice = voice;
+  u.rate = opts.rate || 0.95;
+  u.pitch = opts.pitch || 1.02;
+  u.volume = 1.0;
+  u.onend = onend;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+  return u;
+}
+
+/* ---------- Audio utils ---------- */
+let audioCtx=null, bgOsc=null, bgGain=null;
+function ensureAudio(){ try{ audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); }catch(e){ audioCtx=null; } }
+function beepOnce(){ ensureAudio(); if(!audioCtx) return; const o=audioCtx.createOscillator(); const g=audioCtx.createGain(); o.type='sine'; o.frequency.value=1100; g.gain.value=0.04; o.connect(g); g.connect(audioCtx.destination); o.start(); setTimeout(()=>o.stop(),120); }
+function startBackgroundTone(){ ensureAudio(); if(!audioCtx) return; stopBackgroundTone(); bgOsc=audioCtx.createOscillator(); bgGain=audioCtx.createGain(); bgOsc.type='sine'; bgOsc.frequency.value=90; bgGain.gain.value=0.0025; bgOsc.connect(bgGain); bgGain.connect(audioCtx.destination); bgOsc.start(); }
+function stopBackgroundTone(){ try{ if(bgOsc){ bgOsc.stop(); bgOsc.disconnect(); } if(bgGain) bgGain.disconnect(); bgOsc=null; bgGain=null; }catch(e){} }
+
+/* ---------- Timer ---------- */
+let callStart=null, timerInterval=null;
+function startTimer(){ callStart=Date.now(); timerInterval=setInterval(()=>{ const s=Math.floor((Date.now()-callStart)/1000); timerEl.textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); },800); }
+function stopTimer(){ clearInterval(timerInterval); timerInterval=null; timerEl.textContent='00:00'; }
+
+/* ---------- Recognition with buffering ---------- */
+let recognition=null, listening=false;
+let transcriptBuffer = '';
+let bufferTimer = null;
+const BUFFER_MS = 1200; // slightly larger buffer to combine chunks
+
+function makeRecognition(){
+  const R = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!R){ alert('Use Chrome (SpeechRecognition required)'); return null; }
+  const r = new R();
+  r.lang = 'en-IN'; // English only
+  r.continuous = true;
+  r.interimResults = false;
+  r.onstart = ()=> { statusEl.textContent='Listening...'; };
+  r.onerror = (e)=>{ console.warn('rec error', e); appendBubbleRaw('bot','Recognition error: '+(e.error||e.message||e)); };
+  r.onresult = (ev)=> {
+    const chunk = ev.results[ev.results.length-1][0].transcript.trim();
+    if(!listening && /\bhello assistant|hey assistant|hello\b/i.test(chunk)){
+      botBubble('(Hotword detected)', 200);
+      setTimeout(()=> startCall(), 250);
+      return;
+    }
+    transcriptBuffer = (transcriptBuffer ? transcriptBuffer + ' ' : '') + chunk;
+    if(bufferTimer) clearTimeout(bufferTimer);
+    bufferTimer = setTimeout(()=> {
+      const finalText = transcriptBuffer.trim();
+      transcriptBuffer = '';
+      processBufferedUtterance(finalText);
+    }, BUFFER_MS);
+  };
+  r.onend = ()=> {
+    if(listening){ setTimeout(()=> { try{ r.start(); }catch(e){ console.warn(e); } }, 250); }
+    else statusEl.textContent = 'Idle';
+  };
+  return r;
+}
+
+/* ---------- Number parsing (words -> numbers) ---------- */
+function wordsToNumber(s){
+  if(!s || typeof s !== 'string') return null;
+  s = s.toLowerCase().replace(/[^a-z0-9\s-]/g,' ').replace(/\band\b/g,' ');
+  const small = {zero:0,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,thirteen:13,fourteen:14,fifteen:15,sixteen:16,seventeen:17,eighteen:18,nineteen:19};
+  const tens = {twenty:20,thirty:30,forty:40,fifty:50,sixty:60,seventy:70,eighty:80,ninety:90};
+  const scales = {hundred:100,thousand:1000};
+  let words = s.split(/\s+/).filter(Boolean);
+  let total = 0;
+  let current = 0;
+  let found = false;
+  for(const w of words){
+    if(small[w] !== undefined){ current += small[w]; found = true; }
+    else if(tens[w] !== undefined){ current += tens[w]; found = true; }
+    else if(w in scales){ current = Math.max(1,current) * scales[w]; total += current; current = 0; found = true; }
+    else if(/\d+/.test(w)){ current += parseInt(w,10); found = true; }
+    else {
+      // stop if word is not numeric (but continue)
+    }
+  }
+  const result = total + current;
+  return found ? result : null;
+}
+
+/* ---------- fuzzy matching helpers ---------- */
+function levenshtein(a,b){
+  if(a===b) return 0;
+  const al=a.length, bl=b.length;
+  if(al===0) return bl;
+  if(bl===0) return al;
+  const matrix = Array.from({length:al+1}, ()=> Array(bl+1).fill(0));
+  for(let i=0;i<=al;i++) matrix[i][0]=i;
+  for(let j=0;j<=bl;j++) matrix[0][j]=j;
+  for(let i=1;i<=al;i++){
+    for(let j=1;j<=bl;j++){
+      const cost = a[i-1]===b[j-1] ? 0 : 1;
+      matrix[i][j] = Math.min(matrix[i-1][j]+1, matrix[i][j-1]+1, matrix[i-1][j-1]+cost);
+      if(i>1 && j>1 && a[i-1]===b[j-2] && a[i-2]===b[j-1]){
+        matrix[i][j] = Math.min(matrix[i][j], matrix[i-2][j-2]+cost);
+      }
+    }
+  }
+  return matrix[al][bl];
+}
+function similarityScore(a,b){
+  a = (a||'').toLowerCase().replace(/[^a-z0-9 ]/g,'').trim();
+  b = (b||'').toLowerCase().replace(/[^a-z0-9 ]/g,'').trim();
+  if(!a.length || !b.length) return 0;
+  const dist = levenshtein(a,b);
+  const maxLen = Math.max(a.length, b.length);
+  return 1 - (dist / maxLen);
+}
+function fuzzyMatchMenu(text){
+  text = (text||'').toLowerCase();
+  for(const m of menuItems){
+    if(text.includes(m.toLowerCase())) return m;
+  }
+  const tokens = text.split(/\s+/).filter(Boolean);
+  let best = {item:null,score:0};
+  for(const m of menuItems){
+    const mnorm = m.toLowerCase();
+    const sWhole = similarityScore(text, mnorm);
+    if(sWhole > best.score){ best = {item:m, score:sWhole}; }
+    for(const t of tokens){
+      const s = similarityScore(t, mnorm);
+      if(s > best.score){ best = {item:m, score:s}; }
+    }
+  }
+  // More forgiving threshold (lower number means more fuzzy acceptance)
+  if(best.score >= 0.50) return best.item; // relaxed from 0.58 -> 0.50
+  return null;
+}
+
+/* ---------- Conversation engine (English only) ---------- */
+let convoState = { awaiting:null, order:{} };
+function resetConvo(){ convoState = { awaiting:null, order: { product: 'pizza', menu: menuItems } }; }
+
+/* ensure address is explicitly asked when missing */
+function ensureAddressAsked(){
+  if(convoState.awaiting === 'address') return;
+  convoState.awaiting = 'address';
+  botReply('Where should we deliver? Please tell me the full address or a nearby landmark. I will wait for that.');
+}
+
+function botReply(text, opts={typing:600}){
+  if(opts.typing){
+    botBubble('...', opts.typing);
+    setTimeout(()=> { appendBubbleRaw('bot', text); speak(text); }, opts.typing);
+  } else { appendBubbleRaw('bot', text); speak(text); }
+}
+
+/* extractors */
+function extractQty(t){
+  const m = t.match(/(\d+)\s*(?:pcs?|pieces|pizza|pizzas)?/i);
+  if(m) return m[1];
+  const wnum = wordsToNumber(t);
+  if(wnum) return String(wnum);
+  return null;
+}
+function extractSize(t){ if(/large|lg\b/i.test(t)) return 'large'; if(/medium|md\b/i.test(t)) return 'medium'; if(/small|sm\b/i.test(t)) return 'small'; return null; }
+function extractAddress(t){
+  if(!t || t.trim().length<3) return null;
+  const addrKeywords = /\b(road|rd|street|st|lane|ln|sector|area|near|opp|opposite|house|flat|apartment|apt|colony|block|market|mg|mall|station|park|lane|avenue|av)\b/i;
+  if(addrKeywords.test(t)) return t;
+  const toAt = t.match(/(?:to|at|address is|deliver to|deliver at|deliver)\s+(.{6,})/i);
+  if(toAt && toAt[1]) return toAt[1].trim();
+  if(/\d+\s+\w+/.test(t)) return t;
+  if(t.split(/\s+/).length >= 5) return t; // shorter threshold to accept addresses quicker
+  return null;
+}
+function detectIntent(t){
+  if(/\b(late|delay|where is|not arrived|not delivered)\b/i.test(t)) return 'delivery_issue';
+  if(/\b(wrong|incorrect|not what i ordered)\b/i.test(t)) return 'wrong_order';
+  if(/\b(cancel|refund|return)\b/i.test(t)) return 'cancel_order';
+  if(/\b(payment|paid|card|cash|upi)\b/i.test(t)) return 'payment_issue';
+  if(/\b(menu|what do you have|list|available)\b/i.test(t)) return 'menu_query';
+  return 'order';
+}
+
+/* buffer handling */
+function processBufferedUtterance(rawText){
+  if(!rawText || !rawText.trim()) return;
+  const text = rawText.trim();
+  userBubble(text);
+  processUser(text.toLowerCase());
+}
+
+/* main logic */
+function processUser(text){
+  // if awaiting address explicitly, treat next utterance as address (flexible)
+  if(convoState.awaiting === 'address'){
+    const a = extractAddress(text) || text;
+    convoState.order.address = a;
+    convoState.awaiting = null;
+    botReply('Got the address. Thanks.');
+    // continue checking remaining slots
+  }
+
+  if(/\b(who are you|what is your name|your name|time|date|joke|google)\b/i.test(text)){
+    botReply('Sorry, I can only help with pizza orders. Would you like me to connect you to our customer executive?');
+    return;
+  }
+
+  const intent = detectIntent(text);
+  if(intent === 'menu_query'){ botReply('We have: ' + menuItems.join(', ') + '. Which one would you like?'); return; }
+  if(['delivery_issue','wrong_order','cancel_order','payment_issue'].includes(intent)){ handleProblemIntent(intent); return; }
+
+  const order = convoState.order;
+
+  // fuzzy match items
+  const fuzzy = fuzzyMatchMenu(text);
+  if(fuzzy) order.item = fuzzy;
+
+  for(const m of menuItems) if(!order.item && text.includes(m.toLowerCase())) order.item = m;
+  if(!order.item && /pizza/.test(text)) order.item = 'pizza';
+
+  if(!order.qty){ const q = extractQty(text); if(q) order.qty = q; }
+  if(!order.size){ const s = extractSize(text); if(s) order.size = s; }
+  if(!order.address){ const a = extractAddress(text); if(a) order.address = a; }
+
+  order.notes = (order.notes ? order.notes + ' | ' : '') + text;
+
+  // ask natural questions
+  if(!order.item){ botReply('Which pizza would you like? We have ' + menuItems.slice(0,3).join(', ') + ' and more.'); return; }
+  if(!order.qty){ botReply('How many ' + order.item + ' would you like?'); return; }
+  if(!order.size){ botReply('Which size — small, medium or large?'); return; }
+  if(!order.address){
+    ensureAddressAsked();
+    return;
+  }
+
+  // finalize when address collected
+  finalizeOrder(order);
+}
+
+/* finalize (no ORDERJSON) */
+function finalizeOrder(order){
+  const eta = 25 + Math.floor(Math.random()*20);
+  const obj = {
+    item: order.item,
+    quantity: order.qty,
+    size: order.size,
+    address: order.address,
+    notes: order.notes || '',
+    eta_mins: eta,
+    created_at: new Date().toISOString()
+  };
+  addOrder(obj);
+  botReply(`Order confirmed: ${obj.quantity} x ${obj.size} ${obj.item}. Estimated delivery ~${obj.eta_mins} minutes. Thank you!`, {typing:900});
+  resetConvo();
+}
+
+/* problem handling */
+function handleProblemIntent(type){
+  if(type === 'delivery_issue') botReply('I am sorry your delivery is delayed. Would you like me to connect you to a support executive?');
+  if(type === 'wrong_order') botReply('Sorry about that — we can arrange a replacement or refund. Want me to connect you?');
+  if(type === 'cancel_order') botReply('I can request a cancellation. Please share order id or details to proceed.');
+  if(type === 'payment_issue') botReply('Payment issues can be resolved by our billing team. Should I connect you to them?');
+}
+
+/* start/stop & hotword */
+function startCall(){
+  if(listening) return;
+  resetConvo();
+  beepOnce();
+  setTimeout(()=> {
+    const greeting = 'Hi! Here are our pizza varieties: ' + menuItems.join(', ') + '. What would you like to order?';
+    botReply(greeting, {typing:700});
+    setTimeout(()=> {
+      listening = true;
+      if(!recognition) recognition = makeRecognition();
+      try{ recognition.start(); }catch(e){ console.warn(e); }
+      statusEl.textContent = 'In call';
+      startTimer();
+      startBackgroundTone();
+    }, 700);
+  }, 150);
+}
+function stopCall(){
+  listening = false;
+  if(recognition){ try{ recognition.stop(); } catch(e){} }
+  stopTimer();
+  stopBackgroundTone();
+  statusEl.textContent = 'Call ended';
+  botReply('Call ended. Thank you!');
+}
+
+/* recognition wrapper */
+function makeRecognition(){
+  const R = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!R){ alert('Use Chrome (SpeechRecognition required)'); return null; }
+  const r = new R();
+  r.lang = 'en-IN';
+  r.continuous = true;
+  r.interimResults = false;
+  r.onstart = ()=> { statusEl.textContent='Listening...'; };
+  r.onerror = (e)=> { console.warn('rec error', e); appendBubbleRaw('bot','Recognition error: '+(e.error||e.message||e)); };
+  r.onresult = (ev)=> {
+    const chunk = ev.results[ev.results.length-1][0].transcript.trim();
+    if(!listening && /\bhello assistant|hey assistant|hello\b/i.test(chunk)){
+      botBubble('(Hotword detected)', 200);
+      setTimeout(()=> startCall(), 250);
+      return;
+    }
+    transcriptBuffer = (transcriptBuffer ? transcriptBuffer + ' ' : '') + chunk;
+    if(bufferTimer) clearTimeout(bufferTimer);
+    bufferTimer = setTimeout(()=> {
+      const finalText = transcriptBuffer.trim();
+      transcriptBuffer = '';
+      processBufferedUtterance(finalText);
+    }, BUFFER_MS);
+  };
+  r.onend = ()=> {
+    if(listening){ setTimeout(()=> { try{ r.start(); }catch(e){ console.warn(e); } }, 250); }
+    else statusEl.textContent = 'Idle';
+  };
+  return r;
+}
+
+/* helpers & init */
+function resetConvo(){ convoState = { awaiting:null, order: { product:'pizza', menu: menuItems } }; }
+startBtn.onclick = startCall;
+stopBtn.onclick = stopCall;
+clearBtn.onclick = ()=> { if(confirm('Clear saved orders?')){ orders = []; saveOrders(); appendBubbleRaw('bot','Order history cleared.'); } };
+
+function init(){
+  if(typeof speechSynthesis !== 'undefined') speechSynthesis.getVoices();
+  resetConvo();
+  appendBubbleRaw('bot','Ready. Press Start to simulate incoming call. Say "hello assistant" to wake the bot (English only).');
+}
+init();
+
+</script>
+</body>
+</html>
